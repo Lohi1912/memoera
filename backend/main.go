@@ -387,13 +387,48 @@ This code expires in 10 minutes. Do not share it with anyone.
 }
 
 func sendSMSOTP(mobile, otp string) error {
-	apiKey := os.Getenv("TWOFACTOR_API_KEY")
-	if apiKey == "" {
-		log.Printf("[OTP] 2Factor not configured — OTP for %s: %s", mobile, otp)
-		return nil
+	// Try Fast2SMS first (preferred for India)
+	if key := os.Getenv("FAST2SMS_API_KEY"); key != "" {
+		return sendFast2SMS(mobile, otp, key)
 	}
+	// Fallback to 2Factor
+	if key := os.Getenv("TWOFACTOR_API_KEY"); key != "" {
+		return send2Factor(mobile, otp, key)
+	}
+	log.Printf("[OTP] No SMS provider configured — OTP for %s: %s", mobile, otp)
+	return nil
+}
+
+func sendFast2SMS(mobile, otp, apiKey string) error {
+	// Strip country code — Fast2SMS expects 10-digit Indian number
+	to := strings.TrimPrefix(strings.TrimPrefix(mobile, "+"), "91")
+	if len(to) != 10 {
+		return fmt.Errorf("Fast2SMS: invalid mobile length %d", len(to))
+	}
+	reqBody := fmt.Sprintf(`{"route":"otp","variables_values":"%s","numbers":"%s"}`, otp, to)
+	req, err := http.NewRequest("POST", "https://www.fast2sms.com/dev/bulkV2", strings.NewReader(reqBody))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("authorization", apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("Fast2SMS request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	log.Printf("[OTP] Fast2SMS response status=%d body=%s", resp.StatusCode, string(body))
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("Fast2SMS error: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func send2Factor(mobile, otp, apiKey string) error {
 	to := strings.TrimPrefix(mobile, "+")
-	to = strings.TrimPrefix(to, "91") // VOICE API expects 10-digit number only
+	to = strings.TrimPrefix(to, "91")
 	url := fmt.Sprintf("https://2factor.in/API/V1/%s/VOICE/%s/%s", apiKey, to, otp)
 	resp, err := http.Get(url)
 	if err != nil {
@@ -701,9 +736,9 @@ func verifySecurityQuestionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var storedHash, firstName string
-	err := db.QueryRow(r.Context(), `SELECT security_answer, first_name FROM users WHERE mobile=$1`, req.Mobile).
-		Scan(&storedHash, &firstName)
+	var storedHash, firstName, email string
+	err := db.QueryRow(r.Context(), `SELECT security_answer, first_name, COALESCE(email,'') FROM users WHERE mobile=$1`, req.Mobile).
+		Scan(&storedHash, &firstName, &email)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusUnauthorized, "Incorrect answer")
 		return
@@ -721,18 +756,29 @@ func verifySecurityQuestionHandler(w http.ResponseWriter, r *http.Request) {
 
 	otp := generateOTP()
 	otpMu.Lock()
-	otpStore[req.Mobile] = OTPEntry{OTP: otp, Email: req.Mobile, ExpiresAt: time.Now().Add(10 * time.Minute)}
+	otpStore[req.Mobile] = OTPEntry{OTP: otp, Email: email, ExpiresAt: time.Now().Add(10 * time.Minute)}
 	otpMu.Unlock()
 
 	if err := sendSMSOTP(req.Mobile, otp); err != nil {
 		log.Printf("[OTP] SMS send failed for %s: %v", req.Mobile, err)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"message":      "OTP sent to your mobile.",
+	if email != "" {
+		if err := sendEmailOTP(email, otp, firstName); err != nil {
+			log.Printf("[OTP] Email send failed for %s: %v", email, err)
+		}
+	}
+
+	resp := map[string]string{
+		"message":      "OTP sent.",
 		"maskedMobile": maskMobile(req.Mobile),
-	})
+	}
+	if email != "" {
+		resp["maskedEmail"] = maskEmail(email)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func verifyOTPHandler(w http.ResponseWriter, r *http.Request) {
